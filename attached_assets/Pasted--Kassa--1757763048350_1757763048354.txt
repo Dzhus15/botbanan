@@ -1,0 +1,106 @@
+# Документация по ЮKassa: Диагностика и решение проблем с уведомлениями и зачислением платежей
+
+Эта документация предназначена для агента поддержки, чтобы предоставить ему необходимые инструкции по диагностике и устранению неисправностей в системе ЮKassa. Основные проблемы: **уведомления (webhooks) не приходят** и **платежи не зачисляются на счет**. Мы опираемся на официальную документацию ЮKassa и распространенные сценарии из практики интеграции.
+
+Документация разделена на разделы: обзор, диагностика, шаги по решению и API-эндпоинты. Рекомендуется начинать с проверки настроек в личном кабинете ЮKassa (https://yookassa.ru/my).
+
+## 1. Обзор системы уведомлений и платежей в ЮKassa
+
+### Уведомления (HTTP-уведомления или webhooks)
+- **Назначение**: Уведомления позволяют отслеживать изменения статусов объектов (платежей, возвратов, выплат) без периодических запросов к API. Они отправляются на указанный URL при событиях, таких как `payment.succeeded` (платеж успешен) или `payment.canceled` (платеж отменен).
+- **Формат**: POST-запрос на ваш URL с JSON-телом, содержащим:
+  - `type`: "notification".
+  - `event`: Тип события (e.g., `payment.succeeded`).
+  - `object`: Детали объекта (e.g., ID платежа, статус).
+- **Подтверждение**: Сервер должен ответить HTTP-кодом 200. Иначе ЮKassa будет повторять отправку в течение 24 часов.
+- **Безопасность**: Проверяйте IP-адреса отправителя (список: 185.71.76.0/27, 185.71.77.0/27, 77.75.153.0/25, 77.75.156.11, 77.75.156.35, 77.75.154.128/25, 2a02:5180::/32). URL должен быть HTTPS с TLS 1.2+ на порту 443 или 8443.
+
+### Поток платежей
+- **Этапы**: 
+  1. Создание платежа (POST /v3/payments) → статус `pending`.
+  2. Подтверждение пользователем (e.g., ввод карты, 3D Secure).
+  3. Успех (`succeeded`) или отказ (`canceled`).
+  4. Зачисление: Деньги поступают на расчетный счет на следующий рабочий день (минус комиссия). Для двухстадийных платежей (capture=false) требуется явный захват (capture=true).
+- **Проблемы с зачислением**: Часто связаны с неполучением уведомлений о статусе `succeeded`, что приводит к отсутствию обновления в вашей системе.
+
+## 2. Диагностика проблем
+
+### Проблема 1: Уведомления не приходят
+| Возможная причина | Симптомы | Как проверить |
+|--------------------|----------|---------------|
+| Неправильная настройка URL | Уведомления не доходят до сервера | В личном кабинете ЮKassa: Интеграция → HTTP-уведомления. Убедитесь, что URL заполнен (e.g., https://your-site.com/webhook) и все события включены (payment.succeeded, payment.canceled и т.д.).<grok:render card_id="333017" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">15</argument></grok:render><grok:render card_id="4a7935" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">20</argument></grok:render> |
+| Сервер не отвечает 200 OK | Повторные попытки или таймауты | Проверьте логи сервера на входящие POST-запросы от IP ЮKassa. Тестируйте эндпоинт (e.g., ngrok для локального теста). |
+| Несовместимый протокол | Отказы по TLS | URL должен быть HTTPS с TLS 1.2+. Проверьте сертификат (CA-выданный или self-signed).<grok:render card_id="66163c" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">31</argument></grok:render> |
+| OAuth vs Basic Auth | Уведомления только для вашего токена | Для партнерской программы — создайте webhooks через API для каждого токена.<grok:render card_id="e2045c" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">0</argument></grok:render> |
+| Фильтры в интеграции | Уведомления отключены для тестового магазина | Убедитесь, что используется production-магазин, а не тестовый.<grok:render card_id="fcfbf3" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">3</argument></grok:render> |
+
+### Проблема 2: Платежи не зачисляются
+| Возможная причина | Симптомы | Как проверить |
+|--------------------|----------|---------------|
+| Статус платежа не `succeeded` | Деньги не на счете, но в ЛК видны как pending | Запросите статус по API (GET /v3/payments/{id}). Если `canceled` или `pending` — платеж отклонен (e.g., недостаточно средств, 3D Secure).<grok:render card_id="820aca" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">8</argument></grok:render><grok:render card_id="4bd72b" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">21</argument></grok:render> |
+| Нет уведомления о статусе | Система не обновляет баланс | См. раздел уведомлений. Альтернатива: Периодические GET-запросы к API.<grok:render card_id="a3b383" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">7</argument></grok:render> |
+| Двухстадийный платеж без capture | Средства заблокированы, но не списаны | В запросе на создание платежа укажите `capture: true`. Для существующих — POST /v3/payments/{id}/capture.<grok:render card_id="106f7e" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">24</argument></grok:render> |
+| Проблемы с фискализацией/чеками | Зачисление задержано из-за 54-ФЗ | Проверьте настройки чеков в ЛК. Деньги зачисляются на следующий день.<grok:render card_id="506df2" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">29</argument></grok:render> |
+| Отказ банка или ошибка | Платеж declined | Проверьте коды ошибок в API-ответе (e.g., 4004 — недостаточно средств).<grok:render card_id="047baf" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">4</argument></grok:render> |
+
+## 3. Шаги по решению проблем
+
+### Для уведомлений:
+1. **Проверьте настройки в ЛК**:
+   - Зайдите в https://yookassa.ru/my → Интеграция → HTTP-уведомления.
+   - Укажите/обновите URL (HTTPS, порт 443/8443).
+   - Включите все нужные события (минимум: payment.succeeded, payment.waiting_for_capture).
+   - Сгенерируйте секретный ключ (Интеграция → Ключи API) и добавьте в ваш сервер для верификации.<grok:render card_id="be27cf" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">26</argument></grok:render><grok:render card_id="a8cf15" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">31</argument></grok:render>
+   
+2. **Тестирование**:
+   - Используйте тестовый режим (тестовые карты: 4111 1111 1111 1111, CVV 000, дата any).
+   - Отправьте тестовый платеж и проверьте логи сервера на POST от IP ЮKassa.
+   - Если OAuth: Создайте webhook через API (POST /v3/webhooks с event и URL).<grok:render card_id="6dba95" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">0</argument></grok:render>
+
+3. **Обработка на сервере**:
+   - Пример (PHP с SDK): 
+     ```php
+     use YooKassa\Model\Notification;
+     $input = file_get_contents('php://input');
+     $notification = Notification::createFromJson($input);
+     if ($notification->getEvent() === 'payment.succeeded') {
+         // Обновите статус в БД
+     }
+     http_response_code(200); // Обязательно!
+     ```
+   - Верните 200 OK в течение 10 сек. Логируйте все входящие запросы.
+
+4. **Если не помогает**: Обратитесь в поддержку ЮKassa через ЛК (раздел "Поддержка") или poisk@yoomoney.ru для поиска платежей.<grok:render card_id="695a08" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">18</argument></grok:render>
+
+### Для зачисления платежей:
+1. **Проверьте статус**:
+   - Используйте API: GET https://api.yookassa.ru/v3/payments/{payment_id} (авторизация: Basic Auth с shopId:secretKey).
+   - Если `succeeded` — зачисление на счет на следующий день. Проверьте банковский выписку.
+
+2. **Завершите двухстадийный платеж**:
+   - POST https://api.yookassa.ru/v3/payments/{id}/capture с idempotenceKey.
+
+3. **Общие проверки**:
+   - Убедитесь, что магазин не тестовый (в ЛК: Магазины → Выберите production).<grok:render card_id="3f2902" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">17</argument></grok:render>
+   - Проверьте валюту и регион (Настройки → Общие).<grok:render card_id="583e1e" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">17</argument></grok:render>
+   - Если интеграция с CMS (e.g., YCLIENTS, Ecwid): Переподключите модуль и обновите URL уведомлений.<grok:render card_id="712f3a" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">15</argument></grok:render>
+
+## 4. Ключевые API-эндпоинты для проверки
+
+| Эндпоинт | Метод | Описание | Пример |
+|----------|--------|----------|--------|
+| /v3/payments | POST | Создать платеж | `{"amount": {"value": "1000.00", "currency": "RUB"}, "capture": true, "confirmation": {"type": "redirect", "return_url": "https://your-site.com/success"}}` |
+| /v3/payments/{id} | GET | Получить статус платежа | Авторизация: Basic {shopId}:{secretKey} |
+| /v3/payments/{id}/capture | POST | Захватить платеж (для двухстадийных) | `{"idempotence_key": "unique-key"}` |
+| /v3/webhooks | POST | Создать webhook (OAuth) | `{"event": "payment.succeeded", "url": "https://your-site.com/webhook"}` |
+| /v3/webhooks | GET | Список webhooks | Для проверки подписок |
+
+- **Авторизация**: Basic Auth (shopId:secretKey из ЛК) или OAuth для партнеров.
+- **SDK**: Рекомендуем использовать официальные библиотеки (PHP, Python, etc.) для упрощения.<grok:render card_id="59ebb2" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">1</argument></grok:render><grok:render card_id="c2ab9d" card_type="citation_card" type="render_inline_citation"><argument name="citation_id">30</argument></grok:render>
+
+## Рекомендации агенту
+- Соберите от клиента: ID платежа, логи сервера, скриншоты настроек ЛК.
+- Тестируйте в sandbox-режиме перед production.
+- Если проблема persists, эскалируйте в поддержку ЮKassa с деталями (дата/время платежа, ID).
+
+Эта документация основана на актуальной информации на сентябрь 2025 г. Для обновлений проверьте https://yookassa.ru/developers.

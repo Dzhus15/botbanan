@@ -1,0 +1,180 @@
+# Документация по интеграции модели Nano Banana в Telegram-бота через API kie.ai
+
+Эта документация поможет вам легко интегрировать модель **Nano Banana** (также известную как Gemini 2.5 Flash Image Preview) в вашего Telegram-бота. Модель Nano Banana — это продвинутый AI-инструмент от Google для генерации и редактирования изображений на основе естественного языка. Она excels в создании изображений из текста (text-to-image), редактировании существующих изображений (image-to-image), сохранении consistency персонажей и сцен, а также в быстрых операциях с низкой задержкой.
+
+Kie.ai предоставляет доступ к этой модели через свой API по доступной цене (от $0.020 за изображение), с простым API-ключом и полной документацией. Это дешевле официального Gemini API от Google ($0.039 за изображение). Интеграция позволит вашему боту принимать текст-промпты или изображения от пользователей и возвращать сгенерированные/отредактированные изображения.
+
+**Предупреждение:** Генерируемые изображения будут содержать водяные знаки (видимые и невидимые SynthID) для обозначения AI-контента. Соблюдайте политику использования Google: не генерируйте вредный, обманный или нарушающий права контент.
+
+## Предварительные требования
+- **Аккаунт на Kie.ai:** Зарегистрируйтесь на [kie.ai](https://kie.ai/) и сгенерируйте API-ключ (Nano Banana API key). Это бесплатно для тестирования, но для производства потребуется пополнение баланса.
+- **Telegram Bot Token:** Создайте бота через [@BotFather](https://t.me/BotFather) в Telegram и получите токен.
+- **Язык программирования:** Рекомендуем Python для простоты. Установите библиотеки:
+  ```
+  pip install python-telegram-bot requests pillow
+  ```
+- **Базовые знания:** Python, HTTP-запросы и Telegram Bot API.
+
+## Обзор API Nano Banana на Kie.ai
+API Kie.ai использует модель Gemini 2.5 Flash Image для задач:
+- **Генерация изображений:** Из текст-промпта (text-to-image).
+- **Редактирование изображений:** Из изображения + промпта (image-to-image), с сохранением consistency (например, изменение фона, одежды, позы, без потери лица/идентичности).
+
+### Основные эндпоинты
+1. **createTask** (POST): Создает задачу на генерацию/редактирование. Возвращает `task_id`.
+   - URL: `https://api.kie.ai/v1/tasks/create`
+   - Параметры (JSON в body):
+     - `model`: "nano-banana" (или "gemini-2.5-flash-image-preview").
+     - `prompt`: Строка с описанием (например, "Создай изображение кошки в космосе").
+     - `image_urls`: Массив URL изображений для редактирования (опционально, для image-to-image). Поддержка base64-данных для файлов.
+     - `aspect_ratio`: "auto" (по умолчанию, native разрешение) или "1:1", "16:9" и т.д. (может стоить extra credits).
+     - `num_images`: Количество изображений (по умолчанию 1, max 4).
+   - Аутентификация: Header `Authorization: Bearer YOUR_API_KEY`.
+   - Пример ответа: `{"task_id": "task-12345", "status": "queued"}`.
+
+2. **getTask** (GET): Проверяет статус задачи по `task_id`.
+   - URL: `https://api.kie.ai/v1/tasks/{task_id}`
+   - Пример ответа: `{"status": "completed", "output": [{"image_url": "https://...generated-image.png"}]}`.
+
+API асинхронный: создайте задачу, затем поллингуйте статус (или используйте webhooks, если поддерживается). Цена: ~$0.020 за изображение (проверьте актуальные тарифы на kie.ai).
+
+**Документация Kie.ai:** Полная спецификация на [kie.ai/docs/nano-banana](https://kie.ai/nano-banana). Там есть примеры кода на Python, JS и cURL.
+
+## Шаги по интеграции в Telegram-бота
+Ваш бот будет:
+1. Получать сообщение от пользователя (текст-промпт или фото + подпись с промптом).
+2. Отправлять запрос в API Kie.ai.
+3. Получать результат и отправлять изображение обратно в чат.
+
+### Шаг 1: Настройка бота
+Создайте файл `bot.py` и импортируйте библиотеки.
+
+```python
+import logging
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+import requests
+import time
+import base64
+from io import BytesIO
+from PIL import Image
+
+# Настройки
+TELEGRAM_TOKEN = 'YOUR_TELEGRAM_BOT_TOKEN'  # Из @BotFather
+KIE_API_KEY = 'YOUR_KIE_AI_API_KEY'  # Из kie.ai
+KIE_BASE_URL = 'https://api.kie.ai/v1'
+
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logger = logging.getLogger(__name__)
+```
+
+### Шаг 2: Обработчики команд
+Добавьте команду `/start` для приветствия и `/help` для инструкций.
+
+```python
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text('Привет! Отправь текст-промпт для генерации изображения или фото с подписью для редактирования (Nano Banana via Kie.ai).')
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text('Инструкции:\n- Текст: "Кошка в космосе" → Генерация нового изображения.\n- Фото + подпись: "Изменить фон на пляж" → Редактирование.\nЦена: ~$0.02 за изображение.')
+
+app = Application.builder().token(TELEGRAM_TOKEN).build()
+app.add_handler(CommandHandler("start", start))
+app.add_handler(CommandHandler("help", help_command))
+```
+
+### Шаг 3: Обработка сообщений (генерация и редактирование)
+- Для текста: text-to-image.
+- Для фото: Скачайте фото, конвертируйте в base64 или URL, используйте image-to-image.
+
+```python
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    prompt = update.message.text or update.message.caption
+    if not prompt:
+        await update.message.reply_text('Отправь текст или фото с подписью!')
+        return
+
+    await update.message.reply_text('Обрабатываю... (Это может занять 10-30 секунд)')
+
+    # Подготовка данных для API
+    data = {
+        "model": "nano-banana",
+        "prompt": prompt,
+        "num_images": 1,
+        "aspect_ratio": "auto"
+    }
+
+    # Если фото, добавляем image_urls
+    image_url = None
+    if update.message.photo:
+        file = await context.bot.get_file(update.message.photo[-1].file_id)
+        photo_bytes = await file.download_as_bytearray()
+        # Конвертируем в base64 (Kie.ai поддерживает)
+        img = Image.open(BytesIO(photo_bytes))
+        buffered = BytesIO()
+        img.save(buffered, format="PNG")
+        img_str = base64.b64encode(buffered.getvalue()).decode()
+        data["image_data"] = img_str  # Или используйте URL, если загружаете на сервер
+        # Альтернатива: Загрузите на публичный хостинг (например, imgur) и используйте image_urls: [url]
+
+    # Создание задачи
+    headers = {
+        "Authorization": f"Bearer {KIE_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    response = requests.post(f"{KIE_BASE_URL}/tasks/create", json=data, headers=headers)
+    if response.status_code != 200:
+        await update.message.reply_text(f'Ошибка API: {response.text}')
+        return
+
+    task_data = response.json()
+    task_id = task_data['task_id']
+
+    # Поллинг статуса (простой вариант; для продакшена используйте webhooks)
+    while True:
+        status_response = requests.get(f"{KIE_BASE_URL}/tasks/{task_id}", headers=headers)
+        status = status_response.json()
+        if status['status'] == 'completed':
+            image_url = status['output'][0]['image_url']  # URL сгенерированного изображения
+            break
+        elif status['status'] == 'failed':
+            await update.message.reply_text('Ошибка генерации!')
+            return
+        time.sleep(5)  # Ждем 5 сек
+
+    # Отправка изображения в чат
+    await context.bot.send_photo(chat_id=update.effective_chat.id, photo=image_url, caption='Готово! Изображение от Nano Banana.')
+
+app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, handle_message))
+```
+
+### Шаг 4: Запуск бота
+Добавьте в конец файла:
+```python
+if __name__ == '__main__':
+    app.run_polling()
+```
+Запустите: `python bot.py`.
+
+## Примеры использования
+1. **Генерация:** Пользователь пишет: "Создай фото нано-банана в ресторане Gemini". Бот генерирует и отправляет изображение.
+2. **Редактирование:** Пользователь отправляет фото собаки с подписью: "Поставь собаку в Париж". Бот редактирует, сохраняя внешность собаки.
+
+**Пример промпта для редактирования:** "Изменить одежду на костюм, фон на пляж, сохранить лицо". Модель хорошо справляется с consistency.
+
+## Обработка ошибок и лучшие практики
+- **Ошибки API:** Проверяйте статус-коды. Если баланс кончился, Kie.ai вернет ошибку 402.
+- **Лимиты:** Max 4 изображения за запрос. Для больших нагрузок используйте очередь (например, Celery).
+- **Безопасность:** Не храните API-ключ в коде — используйте переменные окружения (os.getenv).
+- **Фото:** Если base64 не работает, загрузите фото на публичный сервис (например, Telegram's file_id → download → upload to S3/Imgur) и передайте URL.
+- **Стоимость:** Мониторьте usage на kie.ai. Начните с тестового аккаунта.
+- **Альтернативы:** Если нужно синхронно, интегрируйте с n8n (workflow-шаблоны для Telegram + Nano Banana доступны на n8n.io).
+- **Тестирование:** Протестируйте промпты в Google AI Studio перед интеграцией.
+
+## Дополнительные ресурсы
+- [Kie.ai Nano Banana Docs](https://kie.ai/nano-banana): Полная API-спецификация.
+- [Google Gemini Image Gen Docs](https://ai.google.dev/gemini-api/docs/image-generation): Для понимания модели.
+- [Telegram Bot API](https://core.telegram.org/bots/api): Официальная документация.
+- Примеры: Ищите на GitHub "nano banana telegram bot" или используйте шаблоны n8n для быстрого прототипа.
+
+Если возникнут проблемы, обратитесь в поддержку Kie.ai (24/7). Удачной интеграции! Если нужно доработать код, уточните детали.

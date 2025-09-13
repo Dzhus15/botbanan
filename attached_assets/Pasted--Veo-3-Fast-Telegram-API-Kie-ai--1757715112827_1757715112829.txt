@@ -1,0 +1,236 @@
+# Документация по интеграции модели Veo 3 Fast в Telegram-бота через API Kie.ai
+
+Эта документация предназначена для разработчиков, желающих интегрировать модель Veo 3 Fast (быстрый режим генерации видео от Google DeepMind, доступный через платформу Kie.ai) в Telegram-бота. Veo 3 Fast позволяет генерировать высококачественные 8-секундные видео (720p) с синхронизированным аудио на основе текстового промпта. Интеграция происходит через REST API Kie.ai, что делает её простой и эффективной.
+
+Процесс включает регистрацию на Kie.ai, получение API-ключа, настройку бота в Telegram и обработку запросов на генерацию видео. Мы рассмотрим шаги поэтапно, с примерами кода на Python (используя библиотеку `python-telegram-bot` и `requests` для API-запросов). Предполагается, что у вас есть базовые знания Python и работы с Telegram Bot API.
+
+## 1. Предварительные требования
+
+- **Аккаунт на Kie.ai**: Зарегистрируйтесь на [kie.ai](https://kie.ai/) для получения бесплатных начальных кредитов (около 70 кредитов на старте, что хватит на несколько тестовых видео).
+- **API-ключ Kie.ai**: После регистрации перейдите в раздел "API Keys" в личном кабинете и сгенерируйте ключ. Храните его в секрете (например, в переменных окружения).
+- **Telegram Bot Token**: Создайте бота через [@BotFather](https://t.me/BotFather) в Telegram и получите токен.
+- **Библиотеки Python**:
+  - `python-telegram-bot` (для взаимодействия с Telegram API).
+  - `requests` (для HTTP-запросов к Kie.ai).
+  - Установите их: `pip install python-telegram-bot requests`.
+- **Баланс кредитов**: Veo 3 Fast стоит 80 кредитов за 8-секундное видео с аудио (примерно $0.40). Проверьте баланс в личном кабинете Kie.ai. Ценообразование: 1 кредит = $0.005.
+- **Ограничения**: Видео генерируется асинхронно (может занять от секунд до минут). Используйте webhook или polling для проверки статуса. Модель поддерживает только текстовые промпты (image-to-video в разработке для Fast-версии).
+
+**Важно**: Kie.ai — это прокси-API для Google Veo 3, с ценами на 60-80% ниже официальных (Replicate/Fal.ai). Успешность запросов ~95%, с fallback-механизмом для обхода модерации.
+
+## 2. Обзор API Kie.ai для Veo 3 Fast
+
+API Kie.ai предоставляет эндпоинты для генерации видео. Основной метод — POST-запрос на `/api/v1/veo/generate`. Генерация асинхронная: вы отправляете задачу, получаете ID, затем проверяете статус по ID.
+
+### Базовые эндпоинты
+- **Генерация видео**: `POST https://api.kie.ai/api/v1/veo/generate`
+  - Аутентификация: `Authorization: Bearer YOUR_API_KEY`
+  - Content-Type: `application/json`
+- **Проверка статуса**: `GET https://api.kie.ai/api/v1/veo/status/{task_id}`
+  - Возвращает статус: "pending", "processing", "completed", "failed".
+- **Результат**: При статусе "completed" в ответе будет URL видео (MP4 с аудио).
+
+### Параметры запроса для генерации (JSON-body)
+| Параметр       | Тип     | Обязательный | Описание | Пример для Veo 3 Fast |
+|----------------|---------|--------------|----------|-----------------------|
+| `prompt`      | string | Да          | Текстовый промпт для видео. | "A dog playing in a park on a sunny day" |
+| `model`       | string | Да          | Модель: "veo3-fast" для быстрого режима. | "veo3-fast" |
+| `aspectRatio` | string | Нет         | Соотношение сторон: "16:9" (по умолчанию), "9:16", "1:1". | "16:9" |
+| `seeds`       | integer| Нет         | Сид для воспроизводимости (0-2^32-1). | 12345 |
+| `watermark`   | string | Нет         | Водяной знак (текст). | "MyBot" |
+| `callBackUrl` | string | Нет         | URL для webhook-уведомления о завершении (опционально). | "https://your-bot.com/callback" |
+| `enableFallback` | bool | Нет      | Включить fallback для обхода модерации (дороже). | false |
+| `enableTranslation` | bool | Нет   | Включить перевод промпта (если нужно). | true |
+| `imageUrls`   | array of strings | Нет | URL изображений для image-to-video (не поддерживается в Fast полностью). | [] |
+
+**Пример запроса (cURL)**:
+```
+curl --request POST \
+  --url https://api.kie.ai/api/v1/veo/generate \
+  --header 'Authorization: Bearer YOUR_API_KEY' \
+  --header 'Content-Type: application/json' \
+  --data '{
+    "prompt": "A cat jumping over a fence",
+    "model": "veo3-fast",
+    "aspectRatio": "16:9",
+    "seeds": 12345,
+    "enableFallback": false
+  }'
+```
+
+**Пример ответа (успешный)**:
+```json
+{
+  "task_id": "abc123-def456",
+  "status": "pending",
+  "estimated_time": "30 seconds"
+}
+```
+
+**Проверка статуса (cURL)**:
+```
+curl --request GET \
+  --url https://api.kie.ai/api/v1/veo/status/abc123-def456 \
+  --header 'Authorization: Bearer YOUR_API_KEY'
+```
+
+**Пример ответа completed**:
+```json
+{
+  "task_id": "abc123-def456",
+  "status": "completed",
+  "video_url": "https://storage.kie.ai/videos/abc123.mp4",
+  "duration": 8,
+  "resolution": "720p"
+}
+```
+
+**Ошибки**: 
+- 401: Неверный API-ключ.
+- 402: Недостаточно кредитов.
+- 429: Rate limit (проверьте лимиты в документации Kie.ai).
+- 500: Внутренняя ошибка (fallback поможет).
+
+Полная документация API: [docs.kie.ai/veo3-api](https://docs.kie.ai/veo3-api/generate-veo-3-video).
+
+## 3. Настройка Telegram-бота
+
+### Шаг 1: Создание бота
+- Напишите [@BotFather](https://t.me/BotFather), создайте нового бота командой `/newbot`.
+- Получите токен, например: `123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11`.
+- Установите описание: "Бот для генерации видео с Veo 3 Fast".
+
+### Шаг 2: Базовая структура бота на Python
+Создайте файл `bot.py`. Бот будет:
+- Принимать сообщение с промптом (например, "/generate Кот прыгает через забор").
+- Отправлять запрос на Kie.ai.
+- Polling'ом проверять статус каждые 10 секунд.
+- Отправлять видео пользователю по готовности.
+
+**Пример кода**:
+```python
+import os
+import time
+import logging
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+import requests
+import asyncio
+
+# Настройки
+TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')  # Ваш токен бота
+KIE_API_KEY = os.getenv('KIE_API_KEY')  # Ваш API-ключ Kie.ai
+BASE_URL = 'https://api.kie.ai/api/v1/veo'
+
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Словарь для хранения задач пользователей (user_id: task_id)
+pending_tasks = {}
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text('Привет! Отправьте /generate <промпт> для создания видео с Veo 3 Fast.')
+
+async def generate_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text('Использование: /generate <ваш промпт>')
+        return
+    
+    prompt = ' '.join(context.args)
+    user_id = update.effective_user.id
+    
+    # Отправка запроса на генерацию
+    headers = {
+        'Authorization': f'Bearer {KIE_API_KEY}',
+        'Content-Type': 'application/json'
+    }
+    data = {
+        'prompt': prompt,
+        'model': 'veo3-fast',  # Укажите 'veo3' для Quality-режима
+        'aspectRatio': '16:9',
+        'enableFallback': False
+    }
+    
+    try:
+        response = requests.post(f'{BASE_URL}/generate', headers=headers, json=data)
+        response.raise_for_status()
+        task_data = response.json()
+        task_id = task_data['task_id']
+        
+        pending_tasks[user_id] = {'task_id': task_id, 'chat_id': update.effective_chat.id}
+        await update.message.reply_text(f'Задача создана! ID: {task_id}. Ожидайте видео (проверка каждые 10 сек)...')
+        
+        # Запуск проверки статуса в фоне
+        context.job_queue.run_repeating(check_status, interval=10, first=5, data=user_id)
+        
+    except requests.exceptions.RequestException as e:
+        await update.message.reply_text(f'Ошибка API: {e}')
+
+async def check_status(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+    user_id = job.data
+    
+    if user_id not in pending_tasks:
+        job.schedule_removal()
+        return
+    
+    task_info = pending_tasks[user_id]
+    task_id = task_info['task_id']
+    chat_id = task_info['chat_id']
+    
+    headers = {'Authorization': f'Bearer {KIE_API_KEY}'}
+    
+    try:
+        status_response = requests.get(f'{BASE_URL}/status/{task_id}', headers=headers)
+        status_data = status_response.json()
+        
+        if status_data['status'] == 'completed':
+            video_url = status_data['video_url']
+            await context.bot.send_video(chat_id=chat_id, video=video_url, caption='Ваше видео готово!')
+            del pending_tasks[user_id]
+            job.schedule_removal()
+        elif status_data['status'] == 'failed':
+            await context.bot.send_message(chat_id=chat_id, text='Генерация провалилась. Попробуйте другой промпт.')
+            del pending_tasks[user_id]
+            job.schedule_removal()
+        # Иначе продолжаем polling
+    
+    except Exception as e:
+        logger.error(f'Ошибка проверки: {e}')
+
+def main():
+    application = Application.builder().token(TELEGRAM_TOKEN).build()
+    
+    application.add_handler(CommandHandler('start', start))
+    application.add_handler(CommandHandler('generate', generate_video))
+    
+    # Обработчик текстовых сообщений (опционально, для промптов без команды)
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, generate_video))
+    
+    application.run_polling()
+
+if __name__ == '__main__':
+    main()
+```
+
+### Шаг 3: Запуск бота
+- Установите переменные окружения: `export TELEGRAM_TOKEN=your_token` и `export KIE_API_KEY=your_key`.
+- Запустите: `python bot.py`.
+- Тестируйте: Отправьте боту `/generate A sunny beach with waves crashing`.
+
+**Улучшения**:
+- **Webhook вместо polling**: Для production используйте webhook для уведомлений от Kie.ai (параметр `callBackUrl` в запросе).
+- **Ограничения**: Добавьте проверку баланса кредитов перед запросом (новый эндпоинт `/api/v1/account/balance`).
+- **Обработка ошибок**: Добавьте retry для failed-задач.
+- **Rate limits**: Kie.ai имеет лимиты (проверьте в docs); Telegram — 30 сообщений/сек.
+- **Безопасность**: Не храните ключи в коде; используйте .env-файл.
+
+## 4. Возможные проблемы и советы
+- **Модерация**: Промпты с насилием/знаменитостями могут блокироваться. Включите `enableFallback: true` (дороже на 20-50%).
+- **Качество промптов**: Используйте детальные описания: "A realistic cat jumping over a wooden fence in a green garden, sunny day, dynamic camera". Добавьте стиль: "in cinematic style".
+- **Длительность**: Всегда 8 секунд для Fast. Для длинных видео — генерируйте несколько и монтируйте.
+- **Стоимость**: Мониторьте кредиты. Для больших нагрузок — купите подписку (от $9.99/мес).
+- **Поддержка**: Если проблемы — [support@kie.ai](mailto:support@kie.ai). Документация обновляется часто.
+- **Альтернативы**: Если Fast не подходит, используйте `model: "veo3"` для Quality (400 кредитов, $2.00).
+
+Эта интеграция позволит вашему боту генерировать видео за минуты. Для продвинутых фич (image-to-video) следите за обновлениями Kie.ai. Если нужны дополнения — уточните!

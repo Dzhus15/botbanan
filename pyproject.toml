@@ -1,0 +1,14 @@
+[project]
+name = "repl-nix-workspace"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.11"
+dependencies = [
+    "asyncio-throttle>=1.0.2",
+    "flask>=3.1.2",
+    "flask-cors>=6.0.1",
+    "psycopg2-binary>=2.9.10",
+    "python-telegram-bot==22.3",
+    "requests>=2.32.5",
+    "yookassa>=3.7.0",
+]

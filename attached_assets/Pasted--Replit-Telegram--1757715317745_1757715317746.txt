@@ -1,0 +1,247 @@
+# Документация по настройке базы данных в Replit для Telegram-бота
+
+Эта документация предназначена для агента (или разработчика) в Replit, чтобы правильно настроить базу данных для вашего Telegram-бота. Мы сосредоточимся на использовании встроенной базы данных Replit (Replit Database, которая на базе key-value хранилища, но для реляционных нужд рекомендуется PostgreSQL). Для простоты и совместимости с ботами, такими как ваш (интеграция с Nano Banana или подобными), мы рассмотрим два подхода: **SQLite** (для легковесных приложений) и **PostgreSQL** (рекомендуемый для production, с поддержкой отдельных сред).
+
+Replit предоставляет **отдельные базы данных для development (тестовая среда)** и **production (деплой база)**, что позволяет тестировать изменения без риска для живых данных. Это особенно полезно для ботов, где вы храните пользовательские данные, логи запросов к API (например, Kie.ai) или историю генераций изображений.
+
+**Важно:** Replit Agent (AI-помощник) может автоматизировать часть настройки, но следуйте шагам вручную для точности. Если вы используете Replit Agent, укажите ему: "Настрой отдельные dev и prod базы данных для Telegram-бота на Python с PostgreSQL".
+
+## Предварительные требования
+- Аккаунт в Replit (бесплатный для старта, но для production нужен план с Always On или Deployments от $0.20/день).
+- Созданный Repl с вашим ботом (Python, с библиотекой `python-telegram-bot`).
+- Знакомство с Python и SQL (базовый уровень).
+- Установите библиотеки в Replit (через Shell или pyproject.toml):
+  ```
+  pip install python-telegram-bot psycopg2-binary  # Для PostgreSQL
+  # Или для SQLite: import sqlite3 (встроено)
+  ```
+- Secrets в Replit: Перейдите в раздел "Secrets" (иконка замка) и добавьте переменные окружения, такие как `TELEGRAM_TOKEN`, `KIE_API_KEY`. Для баз данных добавьте credentials (см. ниже).
+
+**Предупреждение:** В production избегайте локального SQLite, так как файлы не сохраняются при деплое (Replit Deployments не персистентны для локальных файлов). Используйте Replit's PostgreSQL или внешнюю БД (например, Neon для PostgreSQL).
+
+## Вариант 1: Настройка с SQLite (для тестовой среды, не рекомендуется для production)
+SQLite подходит для простых тестов в development, где база — это файл. В Replit файл сохраняется в dev, но при деплое он может потеряться. Для разделения test/deploy используйте разные файлы через environment variables.
+
+### Шаг 1: Создание и настройка в Replit
+1. В вашем Repl создайте файл `database.py` для управления БД:
+   ```python
+   import sqlite3
+   import os
+
+   # Используем env var для выбора файла БД
+   DB_PATH = os.getenv('DB_PATH', 'test_bot.db')  # По умолчанию test
+
+   def init_db():
+       conn = sqlite3.connect(DB_PATH)
+       cursor = conn.cursor()
+       # Пример схемы для бота: таблица для пользователей и логов
+       cursor.execute('''
+           CREATE TABLE IF NOT EXISTS users (
+               user_id INTEGER PRIMARY KEY,
+               username TEXT,
+               prompts TEXT  -- Хранение промптов для Nano Banana
+           )
+       ''')
+       cursor.execute('''
+           CREATE TABLE IF NOT EXISTS logs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               user_id INTEGER,
+               action TEXT,
+               timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+           )
+       ''')
+       conn.commit()
+       conn.close()
+
+   def add_user(user_id, username):
+       conn = sqlite3.connect(DB_PATH)
+       cursor = conn.cursor()
+       cursor.execute('INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)', (user_id, username))
+       conn.commit()
+       conn.close()
+
+   # Другие функции: get_user, log_action и т.д.
+   ```
+
+2. В основном файле бота (`bot.py`) импортируйте и инициализируйте:
+   ```python
+   import os
+   from database import init_db, add_user
+
+   # Настройка env vars в Secrets Replit
+   if os.getenv('ENV') == 'test':
+       os.environ['DB_PATH'] = 'test_bot.db'
+   else:
+       os.environ['DB_PATH'] = 'prod_bot.db'  # Но в deploy это не сработает!
+
+   init_db()
+
+   # В обработчике сообщений бота:
+   # add_user(update.effective_user.id, update.effective_user.username)
+   ```
+
+3. Для тестовой среды:
+   - В Secrets добавьте `ENV=test` и `DB_PATH=test_bot.db`.
+   - Запустите Repl: `python bot.py`. База создастся в файле `test_bot.db`.
+   - Тестируйте: Отправьте сообщения боту, проверьте данные в файле (используйте DB Browser for SQLite локально или print в коде).
+
+4. Для deploy (ограничено):
+   - При деплое (кнопка "Deploy" в Replit) файл `prod_bot.db` не сохранится. Решение: Используйте внешний хостинг (например, upload to GitHub и pull), но это неидеально. Перейдите к PostgreSQL для production.
+
+**Проблемы с SQLite в Replit:**
+- Не thread-safe для multi-user ботов (используйте queue для операций).
+- Файлы не персистентны в Deployments.<grok:render card_id="c1e980" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">13</argument>
+</grok:render> Рекомендуется только для тестов.
+
+## Вариант 2: Настройка с PostgreSQL (рекомендуемый для test и deploy)
+Replit предоставляет встроенный PostgreSQL (на базе Neon), с автоматической поддержкой отдельных dev и prod баз. Dev база — для локального тестирования, prod — для деплоя. Credentials генерируются автоматически как env vars.
+
+### Шаг 1: Включение PostgreSQL в Replit
+1. В вашем Repl перейдите в раздел "Tools" > "Database" (или используйте Replit Agent: "Добавь PostgreSQL базу для бота").
+2. Нажмите "Create Database" — Replit создаст PostgreSQL инстанс.
+   - Для dev: База доступна сразу в workspace.
+   - Для prod: При первом деплое Replit создаст отдельную prod базу с свежей схемой (без данных из dev).<grok:render card_id="7b5025" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">10</argument>
+</grok:render>
+
+3. Replit автоматически добавит env vars в Secrets:
+   - `DATABASE_URL` — полный connection string (postgres://user:pass@host:port/db).
+   - Другие: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`.
+
+### Шаг 2: Код для подключения и миграций
+Создайте `database.py`:
+```python
+import os
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from urllib.parse import urlparse
+
+# Парсинг DATABASE_URL
+def get_db_connection():
+    url = os.getenv('DATABASE_URL')
+    if not url:
+        raise ValueError("DATABASE_URL not set")
+    parsed = urlparse(url)
+    conn = psycopg2.connect(
+        database=parsed.path[1:],
+        user=parsed.username,
+        password=parsed.password,
+        host=parsed.hostname,
+        port=parsed.port
+    )
+    return conn
+
+def init_db():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    # Схема для бота
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            user_id BIGINT PRIMARY KEY,
+            username VARCHAR(255),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS logs (
+            id SERIAL PRIMARY KEY,
+            user_id BIGINT REFERENCES users(user_id),
+            action TEXT,
+            prompt TEXT,  -- Для Nano Banana промптов
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+def add_user(user_id, username):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('INSERT INTO users (user_id, username) VALUES (%s, %s) ON CONFLICT DO NOTHING', (user_id, username))
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+# Функция для логирования запроса к API
+def log_request(user_id, action, prompt):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('INSERT INTO logs (user_id, action, prompt) VALUES (%s, %s, %s)', (user_id, action, prompt))
+    conn.commit()
+    cursor.close()
+    conn.close()
+```
+
+В `bot.py`:
+```python
+import os
+from database import init_db, add_user, log_request
+
+# Инициализация при старте
+init_db()
+
+# В обработчике сообщений:
+# add_user(update.effective_user.id, update.effective_user.username)
+# log_request(update.effective_user.id, 'generate_image', prompt)
+```
+
+### Шаг 3: Настройка тестовой (dev) базы
+1. В dev режиме (локальный запуск Repl):
+   - Env vars уже настроены Replit.
+   - Запустите: `python bot.py`.
+   - Тестируйте: Используйте SQL Runner в Replit (в Database tool) для просмотра/вставки данных.
+     - Пример запрос: `SELECT * FROM users;`
+   - Изменения применяются только к dev базе. Используйте preview deployments для теста.<grok:render card_id="64b600" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">1</argument>
+</grok:render>
+
+2. Для безопасного тестирования:
+   - Перед деплоем проверьте схему в dev.
+   - Replit Agent спросит о применении изменений к prod при redeploy (если изменения в схеме).
+
+### Шаг 4: Настройка deploy (production) базы
+1. Нажмите "Deploy" в Replit (Static, Autoscale или Reserved VM для ботов).
+   - Replit создаст prod базу автоматически (отдельную от dev, с копией схемы, но без данных).<grok:render card_id="290d47" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">10</argument>
+</grok:render>
+   - Env vars для prod: Replit обновит `DATABASE_URL` на prod credentials (доступны в Deploy settings).
+
+2. Деплой шаги:
+   - Выберите тип: Для бота — "Autoscale" (масштабируется под нагрузку).
+   - Укажите webhook для Telegram: В коде добавьте `app.run_polling()` для dev, но для prod используйте webhook (см. Telegram docs).
+   - При деплое: Replit применит миграции (если используете Alembic или manual в init_db).
+   - Проверьте: После деплоя протестируйте бота в Telegram — данные пойдут в prod базу.
+
+3. Мониторинг и миграции:
+   - В Replit Dashboard > Deployments: Просмотр логов, usage.
+   - Для схемных изменений: Используйте Drizzle или SQL Runner для preview в dev, затем deploy.
+   - Если нужно разделить env: Добавьте `ENV=production` в prod Secrets и условно применяйте init_db только если таблиц нет.
+
+**Лучшие практики для бота:**
+- **Безопасность:** Никогда не коммитьте credentials. Используйте Secrets.<grok:render card_id="fca1a1" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">6</argument>
+</grok:render>
+- **Multi-user:** PostgreSQL thread-safe; для SQLite — используйте WAL mode (`PRAGMA journal_mode=WAL;`).
+- **Бэкапы:** Replit/Neon предоставляет автоматические бэкапы для prod.
+- **Интеграция с ботом:** В handle_message вызывайте DB функции после API-запросов (например, сохраняйте URL сгенерированного изображения).
+- **Ошибки:** Обрабатывайте `psycopg2.OperationalError` (connection issues). Добавьте retry logic.
+- **Стоимость:** Бесплатно для dev; prod — от $0.20/день + DB usage (проверьте в billing).
+
+## Дополнительные ресурсы
+- [Replit Docs: Production Databases](https://docs.replit.com/cloud-services/storage-and-databases/production-databases)<grok:render card_id="82ed16" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">1</argument>
+</grok:render> — Официальная документация по dev/prod разделению.
+- [Replit Blog: Separate Dev/Prod Databases](https://blog.replit.com/introducing-a-safer-way-to-vibe-code-with-replit-databases)<grok:render card_id="36c151" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">10</argument>
+</grok:render> — Анонс фичи.
+- [Telegram Bot Tutorial on Replit](https://docs.replit.com/tutorials/telegram-bot)<grok:render card_id="435c67" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">3</argument>
+</grok:render> — Базовый гайд.
+- GitHub примеры: Ищите "telegram-bot replit postgresql".
+- Поддержка: Ask.replit.com или Reddit r/replit.<grok:render card_id="24aee1" card_type="citation_card" type="render_inline_citation">
+<argument name="citation_id">0</argument>
+</grok:render>
+
+Если агент в Replit следует этой документации, база будет настроена правильно. Для кастомизации (например, добавление таблиц для Nano Banana) уточните схему данных. Удачной настройки!

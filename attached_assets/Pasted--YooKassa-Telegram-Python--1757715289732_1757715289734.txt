@@ -1,0 +1,156 @@
+Документация по интеграции оплаты через YooKassa в Telegram-бота (Python)
+Эта документация поможет вам легко интегрировать систему оплаты через YooKassa (ранее Yandex.Kassa) в вашего Telegram-бота. YooKassa — это популярный российский платежный шлюз, поддерживающий множество способов оплаты, включая банковские карты (Visa, Mastercard, Мир), электронные кошельки (YooMoney), SberPay, T-Pay, Mir Pay, FPS (быстрые платежи), QIWI, WebMoney, Apple Pay, Google Pay, банковские переводы, оплату в рассрочку (например, через Сбербанк), наличными через терминалы и другие. Мы настроим интеграцию так, чтобы бот предлагал все возможные способы оплаты сразу через хостинговую страницу YooKassa (payment page), где пользователь сам выберет метод.
+Интеграция использует Telegram Bot Payments API для создания инвойсов (счетов), который работает с YooKassa как провайдером. Это позволяет отправлять инвойс боту, и пользователь увидит кнопку "Оплатить", ведущую на страницу YooKassa с выбором всех доступных методов (на основе настроек вашего аккаунта в YooKassa). Для полного контроля над всеми методами также опишем прямую интеграцию через YooKassa API (с SDK), где вы можете генерировать ссылку на платеж и отправлять её в боте.
+Предупреждение:
+YooKassa требует регистрации бизнеса (ИП/ООО) и верификации. Тестируйте в тестовом режиме (test mode).
+Соблюдайте 54-ФЗ (онлайн-кассы для РФ): YooKassa автоматически генерирует чеки, но укажите receipt в запросах.
+Все способы оплаты активируются в личном кабинете YooKassa (Merchant Profile). По умолчанию доступны карты, YooMoney, SberPay; для остальных (QIWI, наличные и т.д.) включите вручную.
+Цены: Комиссия ~2-3% за транзакцию (зависит от метода; проверьте в кабинете). Минимальный платеж — от 1 RUB.
+Актуальность на 2025 год: YooKassa поддерживает >20 методов, включая локальные (SberPay, Tinkoff Pay) и международные (Apple Pay). Полный список: карты, кошельки, FPS, Mir Pay, T-Pay, кредиты/рассрочка, наличные, мобильный баланс, электронные сертификаты.
+Предварительные требования
+Аккаунт YooKassa: Зарегистрируйтесь на yookassa.ru, создайте магазин (shop), получите Shop ID и Secret Key (из раздела "Интеграция" → "Ключи API"). Включите все доступные способы оплаты в "Способы оплаты".
+Telegram Bot Token: Создайте бота через @BotFather. Включите платежи: /mybots → выберите бота → "Payments" → "Connect to YooKassa" → введите Shop ID и Secret Key. Получите Provider Token (это Secret Key от YooKassa).
+Язык программирования: Python. Установите библиотеки:
+pip install python-telegram-bot yookassa requests
+python-telegram-bot: Для бота (v20+).
+yookassa: Официальный SDK для YooKassa API.
+Сервер: Для webhook-уведомлений от Telegram и YooKassa (используйте ngrok для теста или Heroku/VPS).
+Базовые знания: Python, HTTP-запросы, Telegram Bot API.
+Обзор интеграции
+Через Telegram Payments API (рекомендуется для простоты): Бот отправляет инвойс с sendInvoice. Пользователь кликает "Оплатить" → перенаправляется на страницу YooKassa, где видит все активированные способы оплаты (карты, SberPay, YooMoney и т.д.). После оплаты Telegram уведомляет бота через webhook (pre_checkout_query и successful_payment).
+Через YooKassa API напрямую (для полного контроля): Создайте платеж с confirmation: {type: "redirect"} без указания метода — пользователь увидит выбор всех методов на хостинговой странице. Отправьте ссылку в боте как inline-кнопку.
+Все способы сразу: Не указывайте payment_method_data в запросе — YooKassa покажет все доступные. Активируйте их в кабинете: карты (все), SberPay, T-Pay, Mir Pay, FPS, YooMoney, QIWI, WebMoney, Apple/Google Pay, рассрочка, наличные (через терминалы), мобильный баланс.
+Webhook: Настройте в YooKassa (раздел "Интеграция" → "HTTP-уведомления") URL вашего сервера для уведомлений о статусе (success/fail). В Telegram — polling или webhook для обновлений.
+Тестирование: В YooKassa включите тестовый режим (test payments). Используйте тестовые карты (напр., 4111 1111 1111 1111).
+Документация YooKassa: API Reference. Telegram Payments.
+Шаги по интеграции
+Ваш бот будет:
+Получать команду оплаты (напр., /pay 100 "За подписку").
+Отправлять инвойс или ссылку на платеж.
+Обрабатывать уведомления о успешной оплате (активировать услугу, отправить контент).
+Шаг 1: Настройка бота
+Создайте файл bot.py.
+import logging
+from telegram import Update, LabeledPrice, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, PreCheckoutQueryHandler, MessageHandler, filters, ContextTypes
+from yookassa import Configuration, Payment
+import uuid
+import os
+
+# Настройки
+TELEGRAM_TOKEN = 'YOUR_TELEGRAM_BOT_TOKEN'  # Из @BotFather
+YOOKASSA_SHOP_ID = 'YOUR_SHOP_ID'  # Из YooKassa
+YOOKASSA_SECRET_KEY = 'YOUR_SECRET_KEY'  # Из YooKassa (Provider Token для Telegram)
+
+# Конфигурация YooKassa SDK
+Configuration.account_id = YOOKASSA_SHOP_ID
+Configuration.secret_key = YOOKASSA_SECRET_KEY
+
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logger = logging.getLogger(__name__)
+Шаг 2: Обработчики команд
+Добавьте /start и /pay (для оплаты суммы в RUB).
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text('Привет! Используй /pay <сумма> <описание> для оплаты. Все способы: карты, SberPay, YooMoney и т.д.')
+
+async def pay(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text('Формат: /pay 100 "За подписку"')
+        return
+    
+    amount = int(context.args[0]) * 100  # В копейках (RUB)
+    description = ' '.join(context.args[1:])
+    payload = str(uuid.uuid4())  # Уникальный payload для идентификации
+    title = 'Оплата услуги'
+    currency = 'RUB'
+    
+    # Вариант 1: Через Telegram Payments API (простой, все способы сразу)
+    prices = [LabeledPrice(description, amount)]
+    await context.bot.send_invoice(
+        chat_id=update.effective_chat.id,
+        title=title,
+        description=description,
+        payload=payload,
+        provider_token=YOOKASSA_SECRET_KEY,  # Provider Token от YooKassa
+        currency=currency,
+        prices=prices,
+        start_parameter='payment'  # Для deep linking
+    )
+    
+    # Вариант 2: Через YooKassa API напрямую (для большего контроля)
+    # payment_data = {
+    #     "amount": {"value": str(context.args[0]), "currency": "RUB"},
+    #     "confirmation": {"type": "redirect", "return_url": "https://t.me/YOUR_BOT_USERNAME"},  # Redirect обратно в бот
+    #     "capture": True,
+    #     "description": description,
+    #     "metadata": {"user_id": update.effective_user.id, "payload": payload}
+    #     # Без "payment_method_data" — все способы доступны
+    # }
+    # idempotence_key = str(uuid.uuid4())
+    # res = Payment.create(payment_data, idempotence_key)
+    # if res.confirmation:
+    #     payment_url = res.confirmation.confirmation_url
+    #     keyboard = [[InlineKeyboardButton("Оплатить", url=payment_url)]]
+    #     reply_markup = InlineKeyboardMarkup(keyboard)
+    #     await update.message.reply_text('Оплатите:', reply_markup=reply_markup)
+
+app = Application.builder().token(TELEGRAM_TOKEN).build()
+app.add_handler(CommandHandler("start", start))
+app.add_handler(CommandHandler("pay", pay))
+Шаг 3: Обработка платежей
+Для Telegram API: Обработайте pre_checkout_query (подтвердите) и successful_payment (успех).
+async def pre_checkout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.pre_checkout_query
+    # Проверяем payload или сумму (опционально)
+    if query.invoice_payload != "YOUR_EXPECTED_PAYLOAD":  # Замените на реальную проверку
+        await query.answer(ok=False, error_message="Что-то не так...")
+    else:
+        await query.answer(ok=True)
+
+async def successful_payment_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    payment = update.message.successful_payment
+    await update.message.reply_text(f'Спасибо! Оплата {payment.total_amount / 100} {payment.currency} прошла успешно. ID: {payment.telegram_payment_charge_id}')
+    # Здесь активируйте услугу, сохраните в БД и т.д.
+    # Для YooKassa API: Проверьте статус по payment_id = payment.telegram_payment_charge_id
+
+app.add_handler(PreCheckoutQueryHandler(pre_checkout_callback))
+app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment_callback))
+Для прямого YooKassa API: Добавьте webhook-обработчик для уведомлений от YooKassa (используйте Flask/FastAPI для сервера).
+# Пример webhook (в отдельном файле server.py с Flask)
+from flask import Flask, request
+app_flask = Flask(__name__)
+
+@app_flask.route('/yookassa_webhook', methods=['POST'])
+def yookassa_webhook():
+    event = request.json
+    if event['event'] == 'payment.succeeded':
+        payment_id = event['object']['id']
+        # Обновите статус в БД, уведомите пользователя в Telegram
+        # Отправьте сообщение боту: await bot.send_message(user_id, 'Оплата успешна!')
+    return 'OK', 200
+Запустите сервер и укажите URL в YooKassa (напр., https://yourdomain.com/yookassa_webhook).
+Шаг 4: Запуск бота
+Добавьте в конец bot.py:
+if __name__ == '__main__':
+    app.run_polling()
+Запустите: python bot.py. Для webhook: app.run_webhook(...) (см. docs python-telegram-bot).
+Для сервера с webhook: Интегрируйте Flask в бот или используйте отдельно.
+Примеры использования
+Через Telegram API: Пользователь: /pay 100 "Подписка". Бот отправляет инвойс. Пользователь кликает "Оплатить" → страница YooKassa с выбором: карты, SberPay, YooMoney, FPS и всех активированных. После оплаты — уведомление боту.
+Через YooKassa API: Бот генерирует ссылку, пользователь кликает inline-кнопку → та же страница с всеми методами. Redirect обратно в бот.
+Тестирование: В тестовом режиме используйте карты типа 5555 5555 5555 4444 (успех). Проверьте уведомления.
+Пример с receipt (54-ФЗ): В pay добавьте:
+receipt = {
+    "tax_system_code": 1,  # ОСНО
+    "items": [{"description": description, "amount": {"value": str(context.args[0]), "currency": "RUB"}, "quantity": 1, "vat_code": 2}],
+    "customer": {"email": "user@example.com"}  # Опционально
+}
+payment_data["receipt"] = receipt
+Обработка ошибок и лучшие практики
+Ошибки: Проверяйте статусы (200 OK). Для API: Обрабатывайте исключения yookassa.exceptions.ApiException. Лимиты: Max 600,000 RUB/платеж (увеличьте в кабинете).
+Безопасность: Храните ключи в env (os.getenv). Используйте idempotence_key для избежания дубликатов. Проверяйте payload в pre_checkout.
+Все способы: В кабинете YooKassa активируйте: "Способы оплаты" → Включите все (карты, кошельки, FPS, Mir Pay, T-Pay, Apple/Google Pay, QIWI, наличные). Для международных — укажите страны.
+Webhook: Для Telegram — настройте в @BotFather или коде. Для YooKassa — все события (payment.succeeded, payment.canceled).
+Масштаб: Для высоких нагрузок используйте Celery для очередей. Интегрируйте с БД (SQLite/PostgreSQL) для хранения заказов.
+Лимиты YooKassa: Мин. 1 RUB, макс. зависит от метода (напр., YooMoney — 15,000 RUB/день). Для наличных — через 250,000 терминалов.
+Альтернативы: Если нужно мобильное SDK — для iOS/Android, но для бота хватит API
